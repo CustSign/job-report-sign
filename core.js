@@ -1,9 +1,9 @@
 // PDF logic: make a job report fillable, read its fields, and build the final signed PDF.
 // Everything runs on the device. Nothing is sent over the network.
-import * as pdfjs from "./lib/pdf.min.mjs";
+import * as pdfjs from "./pdf.min.mjs";
 
-pdfjs.GlobalWorkerOptions.workerSrc = new URL("./lib/pdf.worker.min.mjs", import.meta.url).href;
-const STD_FONTS = new URL("./lib/standard_fonts/", import.meta.url).href;
+pdfjs.GlobalWorkerOptions.workerSrc = new URL("./pdf.worker.min.mjs", import.meta.url).href;
+const STD_FONTS = new URL("./", import.meta.url).href;
 const { PDFDocument, rgb, TextAlignment, PDFName, PDFString, PDFBool, StandardFonts,
         PDFTextField, PDFSignature, PDFRef, layoutMultilineText } = window.PDFLib;
 

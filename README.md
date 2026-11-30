@@ -14,8 +14,8 @@ GitHub Pages hosts it for free.
    - Choose **Public** (only the app's code is public; your reports never go there)
    - Click **Create repository**.
 3. On the next page, click the link **uploading an existing file**.
-4. Unzip `job-report-sign.zip`. Open the unzipped folder, select **everything inside it**
-   (including the `lib` and `icons` folders) and drag it onto the GitHub page.
+4. Unzip `job-report-sign.zip`. Open the unzipped folder, select **all the files inside it**
+   (there are no sub-folders) and drag them onto the GitHub page, or use "choose your files".
    Wait for all files to finish uploading, then click **Commit changes**.
 5. Go to **Settings** → **Pages** (left menu).
    Under **Branch**, choose **main** and **/(root)**, then click **Save**.
