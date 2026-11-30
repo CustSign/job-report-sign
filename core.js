@@ -1,0 +1,349 @@
+// PDF logic: make a job report fillable, read its fields, and build the final signed PDF.
+// Everything runs on the device. Nothing is sent over the network.
+import * as pdfjs from "./lib/pdf.min.mjs";
+
+pdfjs.GlobalWorkerOptions.workerSrc = new URL("./lib/pdf.worker.min.mjs", import.meta.url).href;
+const STD_FONTS = new URL("./lib/standard_fonts/", import.meta.url).href;
+const { PDFDocument, rgb, TextAlignment, PDFName, PDFString, PDFBool, StandardFonts,
+        PDFTextField, PDFSignature, PDFRef, layoutMultilineText } = window.PDFLib;
+
+export const GRID_ROWS = [
+  { key: "Date", label: "Date", pdf: "Date" },
+  { key: "DepartureTime", label: "Departure time", pdf: "Departuretime" },
+  { key: "ArrivalTime", label: "Arrival time", pdf: "Arrivaltime" },
+  { key: "WorkBegins", label: "Work begins", pdf: "Workbegins" },
+  { key: "BreakTime", label: "Break time (HR/MIN)", pdf: "Breaktime(HR/MIN)" },
+  { key: "WorkEnd", label: "Work end", pdf: "Workend" },
+  { key: "Return", label: "Return", pdf: "Return" },
+];
+const INSET = 1.5;
+const GRID_FONT = 9, JP_FONT = 10;
+
+export async function openWithPdfjs(bytes) {
+  const task = pdfjs.getDocument({ data: bytes.slice(), isEvalSupported: false, standardFontDataUrl: STD_FONTS });
+  const doc = await task.promise;
+  doc.close = () => task.destroy();
+  return doc;
+}
+
+// ---------------------------------------------------------------- detection
+const norm = (s) => s.replace(/\s+/g, "");
+const mul = (m, n) => [m[0]*n[0]+m[2]*n[1], m[1]*n[0]+m[3]*n[1], m[0]*n[2]+m[2]*n[3], m[1]*n[2]+m[3]*n[3], m[0]*n[4]+m[2]*n[5]+m[4], m[1]*n[4]+m[3]*n[5]+m[5]];
+const apply = (m, x, y) => [m[0]*x+m[2]*y+m[4], m[1]*x+m[3]*y+m[5]];
+
+async function readStrokes(page) {
+  const { OPS } = pdfjs;
+  const strokeOps = new Set([OPS.stroke, OPS.closeStroke, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]);
+  const list = await page.getOperatorList();
+  let ctm = [1,0,0,1,0,0]; const stack = []; const out = [];
+  list.fnArray.forEach((fn, i) => {
+    const a = list.argsArray[i];
+    if (fn === OPS.save) stack.push(ctm);
+    else if (fn === OPS.restore) ctm = stack.pop() || [1,0,0,1,0,0];
+    else if (fn === OPS.transform) ctm = mul(ctm, a);
+    else if (fn === OPS.constructPath && strokeOps.has(a[0]) && a[2]) {
+      const [x0, y0, x1, y1] = a[2];
+      const pts = [apply(ctm,x0,y0), apply(ctm,x1,y0), apply(ctm,x0,y1), apply(ctm,x1,y1)];
+      const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+      out.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) });
+    }
+  });
+  const w = (r) => r.x1 - r.x0, h = (r) => r.y1 - r.y0;
+  return {
+    rects: out.filter(r => w(r) > 3 && h(r) > 3),
+    vlines: out.filter(r => w(r) < 1.5 && h(r) > 3).map(r => ({ x: (r.x0 + r.x1) / 2, y0: r.y0, y1: r.y1 })),
+  };
+}
+
+async function readText(page) {
+  const tc = await page.getTextContent();
+  return tc.items.filter(t => t.str && t.str.trim()).map(t => ({ s: norm(t.str), raw: t.str, x: t.transform[4], y: t.transform[5] }));
+}
+
+const containing = (rects, x, y, minH = 0, maxH = 1e9) =>
+  rects.filter(r => r.x0 - 1 <= x && r.x1 + 1 >= x && r.y0 - 1 <= y && r.y1 + 1 >= y && (r.y1 - r.y0) >= minH && (r.y1 - r.y0) <= maxH)
+       .sort((a, b) => (a.x1 - a.x0) * (a.y1 - a.y0) - (b.x1 - b.x0) * (b.y1 - b.y0));
+const vlinesIn = (vl, x0, x1, bottom, top) =>
+  [...new Set(vl.filter(l => l.x > x0 + 2 && l.x < x1 - 2 && l.y0 <= bottom + 2 && l.y1 >= top - 2).map(l => Math.round(l.x * 100) / 100))].sort((a, b) => a - b);
+
+function findFields(text, geo, pno) {
+  const { rects, vlines } = geo;
+  const fields = [];
+  let block = 0;
+  const dates = text.filter(t => t.s === "Date" && t.x < 40).sort((a, b) => b.y - a.y);
+  for (const d of dates) {
+    const rows = [];
+    for (const row of GRID_ROWS) {
+      const t = text.find(t => t.s === row.pdf && t.x < 40 && t.y <= d.y + 1 && t.y > d.y - 140);
+      if (!t) break;
+      const r = containing(rects, t.x + 1, t.y + 2, 0, 30)[0];
+      if (!r) break;
+      rows.push(r);
+    }
+    if (rows.length !== GRID_ROWS.length) continue;
+    const top = rows[0].y1, bottom = rows[rows.length - 1].y0, right = rows[0].x1;
+    const xs = [...vlinesIn(vlines, rows[0].x0, right, bottom, top), right];
+    if (xs.length < 2) continue;
+    block++;
+    rows.forEach((row, ri) => {
+      for (let c = 0; c < xs.length - 1; c++)
+        fields.push({ kind: "grid", name: `P${pno}_Times${block}_${GRID_ROWS[ri].key}_Col${c + 1}`, x0: xs[c], y0: row.y0, x1: xs[c + 1], y1: row.y1 });
+    });
+  }
+  const jp = text.find(t => t.s === "JOBPERFORMED");
+  if (jp) {
+    const b = containing(rects, jp.x + 1, jp.y + 2, 100, 700)[0];
+    if (b) {
+      const mid = (b.x0 + b.x1) / 2, top = jp.y - 6;
+      fields.push({ kind: "jp", name: `P${pno}_JobPerformed_Left`, x0: b.x0, y0: b.y0, x1: mid, y1: top });
+      fields.push({ kind: "jp", name: `P${pno}_JobPerformed_Right`, x0: mid, y0: b.y0, x1: b.x1, y1: top });
+      fields.push({ kind: "divider", x0: mid, y0: b.y0, x1: mid, y1: top });
+    }
+  }
+  const se = text.find(t => t.s === "Sinicoengineer");
+  if (se) {
+    const hdr = containing(rects, se.x + 1, se.y + 2, 0, 30)[0];
+    if (hdr) {
+      const row = rects.find(r => r !== hdr && Math.abs(r.y1 - hdr.y0) < 1.5 && Math.abs(r.x0 - hdr.x0) < 1.5 && (r.y1 - r.y0) < 60);
+      if (row) {
+        const split = vlinesIn(vlines, row.x0, row.x1, row.y0, row.y1);
+        const mid = split.length ? split[0] : (row.x0 + row.x1) / 2;
+        fields.push({ kind: "sig", name: `P${pno}_EngineerSignature`, x0: row.x0, y0: row.y0, x1: mid, y1: row.y1 });
+        fields.push({ kind: "sig", name: `P${pno}_CustomerSignature`, x0: mid, y0: row.y0, x1: row.x1, y1: row.y1 });
+      }
+    }
+  }
+  return fields;
+}
+
+// Find the job number printed in the header (used for the output file name).
+function findJobNumber(text) {
+  const label = text.find(t => t.s === "JobNumber");
+  if (!label) return null;
+  const cands = text.filter(t => /^\d{5,}$/.test(t.s) && t.y < label.y && t.y > label.y - 20 && Math.abs(t.x - label.x) < 60);
+  return cands.length ? cands[0].s : null;
+}
+
+const OUR_FIELD = /(Times\d+_\w+_Col\d+|JobPerformed_(Left|Right)|(Engineer|Customer)Signature)$/;
+
+// Returns { bytes, added, jobNumber }. If the PDF already has our fields, it is returned unchanged.
+export async function makeFillable(bytes) {
+  const doc = await openWithPdfjs(bytes);
+  const perPage = [];
+  let jobNumber = null;
+  for (let p = 1; p <= doc.numPages; p++) {
+    const page = await doc.getPage(p);
+    const [text, geo] = await Promise.all([readText(page), readStrokes(page)]);
+    if (!jobNumber) jobNumber = findJobNumber(text);
+    perPage.push(findFields(text, geo, p));
+  }
+  doc.close();
+
+  const out = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const form = out.getForm();
+  if (form.getFields().some(f => OUR_FIELD.test(f.getName()))) return { bytes, added: 0, jobNumber };
+
+  const pages = out.getPages();
+  let added = 0;
+  perPage.forEach((fields, i) => {
+    const page = pages[i];
+    for (const f of fields) {
+      if (f.kind === "divider") {
+        page.drawLine({ start: { x: f.x0, y: f.y0 }, end: { x: f.x1, y: f.y1 }, thickness: 0.5, color: rgb(0.6, 0.6, 0.6) });
+        continue;
+      }
+      const box = { x: f.x0 + INSET, y: f.y0 + INSET, width: f.x1 - f.x0 - 2 * INSET, height: f.y1 - f.y0 - 2 * INSET };
+      added++;
+      if (f.kind === "sig") {
+        const ctx = out.context;
+        const widget = ctx.obj({ Type: "Annot", Subtype: "Widget", FT: "Sig", F: 4,
+          Rect: [box.x, box.y, box.x + box.width, box.y + box.height], P: page.ref });
+        widget.set(PDFName.of("T"), PDFString.of(f.name));
+        const ap = ctx.register(ctx.formXObject([], { BBox: [0, 0, box.width, box.height] }));
+        widget.set(PDFName.of("AP"), ctx.obj({ N: ap }));
+        const ref = ctx.register(widget);
+        page.node.addAnnot(ref);
+        form.acroForm.addField(ref);
+        continue;
+      }
+      const tf = form.createTextField(f.name);
+      tf.addToPage(page, { ...box, borderWidth: 0, backgroundColor: undefined, borderColor: undefined });
+      if (f.kind === "grid") { tf.setAlignment(TextAlignment.Center); tf.setFontSize(GRID_FONT); }
+      else { tf.enableMultiline(); tf.setAlignment(TextAlignment.Left); tf.setFontSize(JP_FONT); }
+      tf.disableScrolling();
+    }
+  });
+  if (!added) return { bytes, added: 0, jobNumber };
+  const helv = await out.embedFont(StandardFonts.Helvetica);
+  form.updateFieldAppearances(helv);
+  form.acroForm.dict.set(PDFName.of("DR"), out.context.obj({ Font: { Helvetica: helv.ref } }));
+  form.acroForm.dict.set(PDFName.of("NeedAppearances"), PDFBool.True);
+  return { bytes: await out.save({ updateFieldAppearances: false }), added, jobNumber };
+}
+
+// ---------------------------------------------------------------- field model
+// Groups the fields of a fillable report into what the app shows.
+export async function readModel(bytes) {
+  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const form = doc.getForm();
+  const pages = doc.getPages();
+  const annotPage = new Map();
+  pages.forEach((p, i) => {
+    const annots = p.node.Annots();
+    if (annots) for (let k = 0; k < annots.size(); k++) { const r = annots.get(k); annotPage.set(r && r.toString(), i); }
+  });
+  const widgetPage = (field) => {
+    const w = field.acroField.getWidgets()[0];
+    if (!w) return 0;
+    const ref = doc.context.getObjectRef(w.dict);
+    if (ref && annotPage.has(ref.toString())) return annotPage.get(ref.toString());
+    return 0;
+  };
+  const tables = new Map(), jp = new Map(), sigs = [];
+  const values = {};
+  for (const f of form.getFields()) {
+    const name = f.getName();
+    const page = widgetPage(f) + 1;
+    let m;
+    if ((m = name.match(/Times(\d+)_(\w+)_Col(\d+)$/)) && f instanceof PDFTextField) {
+      const key = `${page}-${m[1]}`;
+      if (!tables.has(key)) tables.set(key, { page, table: +m[1], cols: {} });
+      const t = tables.get(key);
+      (t.cols[+m[3]] ||= {})[m[2]] = name;
+      values[name] = f.getText() || "";
+    } else if ((m = name.match(/JobPerformed_(Left|Right)$/)) && f instanceof PDFTextField) {
+      if (!jp.has(page)) jp.set(page, { page });
+      const r = f.acroField.getWidgets()[0].getRectangle();
+      jp.get(page)[m[1].toLowerCase()] = { name, width: r.width, height: r.height };
+      values[name] = f.getText() || "";
+    } else if ((m = name.match(/(Engineer|Customer)Signature$/))) {
+      sigs.push({ name, page, who: m[1].toLowerCase() });
+    }
+  }
+  const tableList = [...tables.values()].sort((a, b) => a.page - b.page || a.table - b.table)
+    .map(t => ({ ...t, cols: Object.keys(t.cols).map(Number).sort((a, b) => a - b).map(c => ({ col: c, fields: t.cols[c] })) }));
+  return {
+    pageCount: pages.length,
+    tables: tableList,
+    jobPerformed: [...jp.values()].sort((a, b) => a.page - b.page),
+    sigs,
+    values,
+  };
+}
+
+// ---------------------------------------------------------------- text fitting
+let helvMetrics = null;
+async function metricsFont() {
+  if (!helvMetrics) {
+    const d = await PDFDocument.create();
+    helvMetrics = await d.embedFont(StandardFonts.Helvetica);
+  }
+  return helvMetrics;
+}
+
+// Helvetica (WinAnsi) can't print every character; swap or drop the ones it can't.
+const SWAPS = { "‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", "…": "...", " ": " ", "\t": "    " };
+export async function cleanForPdf(text) {
+  const font = await metricsFont();
+  let out = "";
+  for (const ch of (text || "").normalize("NFC")) {
+    const c = SWAPS[ch] ?? ch;
+    if (c === "\n" || c === "\r") { out += c; continue; }
+    try { font.encodeText(c); font.widthOfTextAtSize(c, 10); out += c; } catch { /* unsupported: dropped */ }
+  }
+  return out.replace(/\r\n?/g, "\n");
+}
+
+// How many printed lines a Job Performed column will use, and how many fit.
+export async function measureColumn(text, width, height) {
+  const font = await metricsFont();
+  const bounds = { x: 1, y: 1, width: width - 2, height: height - 2 };
+  const lh = font.heightAtSize(JP_FONT) * 1.2;
+  const capacity = Math.floor(bounds.height / lh);
+  const clean = await cleanForPdf(text);
+  if (!clean.trim()) return { used: 0, capacity };
+  const layout = layoutMultilineText(clean, { alignment: TextAlignment.Left, fontSize: JP_FONT, font, bounds });
+  return { used: layout.lines.length, capacity };
+}
+
+export async function fitsCell(text, width) {
+  const font = await metricsFont();
+  return font.widthOfTextAtSize(await cleanForPdf(text), GRID_FONT) <= width - 2;
+}
+
+// ---------------------------------------------------------------- output
+function dataUrlToBytes(dataUrl) {
+  const b64 = dataUrl.split(",")[1];
+  const bin = atob(b64); const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+
+// Remove a field and its boxes without needing an appearance (pdf-lib's removeField requires one).
+function dropField(doc, form, f) {
+  for (const w of f.acroField.getWidgets()) {
+    const ref = doc.context.getObjectRef(w.dict);
+    if (ref) for (const p of doc.getPages()) p.node.removeAnnot(ref);
+  }
+  form.acroForm.removeField(f.acroField);
+}
+
+// Fill values, stamp signatures into every matching box, and flatten so nothing stays editable.
+export async function buildPdf(bytes, values, sigs, { signedAt } = {}) {
+  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const form = doc.getForm();
+  const helv = await doc.embedFont(StandardFonts.Helvetica);
+  const images = {};
+  for (const who of ["engineer", "customer"]) {
+    if (sigs && sigs[who]) images[who] = await doc.embedPng(dataUrlToBytes(sigs[who].png));
+  }
+  const pages = doc.getPages();
+  for (const f of form.getFields()) {
+    const name = f.getName();
+    const m = name.match(/(Engineer|Customer)Signature$/);
+    if (m || f instanceof PDFSignature) {
+      const who = m ? m[1].toLowerCase() : null;
+      const img = who && images[who];
+      if (img) {
+        for (const w of f.acroField.getWidgets()) {
+          const r = w.getRectangle();
+          const page = pages.find(p => { const a = p.node.Annots(); return a && a.asArray().some(x => doc.context.lookup(x) === w.dict); }) || pages[0];
+          const padX = 4, padY = 0.5;
+          const scale = Math.min((r.width - 2 * padX) / img.width, (r.height - 2 * padY) / img.height);
+          const w2 = img.width * scale, h2 = img.height * scale;
+          page.drawImage(img, { x: r.x + padX, y: r.y + (r.height - h2) / 2, width: w2, height: h2 });
+        }
+      }
+      dropField(doc, form, f);
+      continue;
+    }
+    if (f instanceof PDFTextField && name in values) {
+      f.setText(await cleanForPdf(values[name]));
+    }
+  }
+  form.updateFieldAppearances(helv);
+  form.flatten({ updateFieldAppearances: false });
+  // Tidy up: drop any leftover links to removed boxes, and the now-empty form.
+  for (const p of doc.getPages()) {
+    const annots = p.node.Annots();
+    if (!annots) continue;
+    for (let i = annots.size() - 1; i >= 0; i--) {
+      const item = annots.get(i);
+      const obj = item instanceof PDFRef ? doc.context.lookup(item) : item;
+      if (!obj) annots.remove(i);
+    }
+    if (annots.size() === 0) p.node.delete(PDFName.of("Annots"));
+  }
+  if (form.getFields().length === 0) doc.catalog.delete(PDFName.of("AcroForm"));
+  if (signedAt) {
+    doc.setModificationDate(new Date(signedAt));
+    doc.setKeywords([`Signed ${new Date(signedAt).toISOString()}`]);
+  }
+  doc.setProducer("Job Report Sign (offline)");
+  return await doc.save();
+}
+
+export async function sha256(bytes) {
+  const h = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
