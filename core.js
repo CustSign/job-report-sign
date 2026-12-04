@@ -255,20 +255,20 @@ export async function cleanForPdf(text) {
 }
 
 // How many printed lines a Job Performed column will use, and how many fit.
-export async function measureColumn(text, width, height) {
+export async function measureColumn(text, width, height, fontSize = JP_FONT) {
   const font = await metricsFont();
   const bounds = { x: 1, y: 1, width: width - 2, height: height - 2 };
-  const lh = font.heightAtSize(JP_FONT) * 1.2;
+  const lh = font.heightAtSize(fontSize) * 1.2;
   const capacity = Math.floor(bounds.height / lh);
   const clean = await cleanForPdf(text);
   if (!clean.trim()) return { used: 0, capacity };
-  const layout = layoutMultilineText(clean, { alignment: TextAlignment.Left, fontSize: JP_FONT, font, bounds });
+  const layout = layoutMultilineText(clean, { alignment: TextAlignment.Left, fontSize, font, bounds });
   return { used: layout.lines.length, capacity };
 }
 
-export async function fitsCell(text, width) {
+export async function fitsCell(text, width, fontSize = GRID_FONT) {
   const font = await metricsFont();
-  return font.widthOfTextAtSize(await cleanForPdf(text), GRID_FONT) <= width - 2;
+  return font.widthOfTextAtSize(await cleanForPdf(text), fontSize) <= width - 2;
 }
 
 // ---------------------------------------------------------------- output
@@ -289,7 +289,7 @@ function dropField(doc, form, f) {
 }
 
 // Fill values, stamp signatures into every matching box, and flatten so nothing stays editable.
-export async function buildPdf(bytes, values, sigs, { signedAt } = {}) {
+export async function buildPdf(bytes, values, sigs, { signedAt, gridFont = GRID_FONT, jpFont = JP_FONT, attachments = [], photosPerPage = 1 } = {}) {
   const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
   const form = doc.getForm();
   const helv = await doc.embedFont(StandardFonts.Helvetica);
@@ -318,6 +318,8 @@ export async function buildPdf(bytes, values, sigs, { signedAt } = {}) {
       continue;
     }
     if (f instanceof PDFTextField && name in values) {
+      if (/Times\d+_\w+_Col\d+$/.test(name)) f.setFontSize(gridFont);
+      else if (/JobPerformed_(Left|Right)$/.test(name)) f.setFontSize(jpFont);
       f.setText(await cleanForPdf(values[name]));
     }
   }
@@ -335,12 +337,57 @@ export async function buildPdf(bytes, values, sigs, { signedAt } = {}) {
     if (annots.size() === 0) p.node.delete(PDFName.of("Annots"));
   }
   if (form.getFields().length === 0) doc.catalog.delete(PDFName.of("AcroForm"));
+  await appendAttachments(doc, attachments, photosPerPage);
   if (signedAt) {
     doc.setModificationDate(new Date(signedAt));
     doc.setKeywords([`Signed ${new Date(signedAt).toISOString()}`]);
   }
   doc.setProducer("Job Report Sign (offline)");
   return await doc.save();
+}
+
+// ---------------------------------------------------------------- extra pages
+// Checks a PDF the user wants to add and returns its page count.
+export async function inspectPdf(bytes) {
+  let src;
+  try { src = await PDFDocument.load(bytes, { ignoreEncryption: true }); }
+  catch { throw new Error("This PDF couldn't be read. It may be damaged."); }
+  if (src.isEncrypted) throw new Error("This PDF is password-protected, so it can't be added.");
+  return src.getPageCount();
+}
+
+// Adds photos and PDFs after the report pages. Photos are placed on pages the same size as the report.
+async function appendAttachments(doc, attachments, photosPerPage) {
+  if (!attachments || !attachments.length) return;
+  const first = doc.getPage(0).getSize();
+  const per = [1, 2, 4].includes(photosPerPage) ? photosPerPage : 1;
+  let i = 0;
+  while (i < attachments.length) {
+    const a = attachments[i];
+    if (a.kind === "pdf") {
+      const src = await PDFDocument.load(a.bytes, { ignoreEncryption: true });
+      try { src.getForm().flatten(); } catch { /* no form, or nothing to flatten */ }
+      const pages = await doc.copyPages(src, src.getPageIndices());
+      pages.forEach(p => doc.addPage(p));
+      i++;
+      continue;
+    }
+    const group = [];
+    while (i < attachments.length && attachments[i].kind === "image" && group.length < per) group.push(attachments[i++]);
+    const page = doc.addPage([first.width, first.height]);
+    const m = 30, gap = 12;
+    const cols = per === 4 ? 2 : 1, rows = per === 1 ? 1 : 2;
+    const cw = (first.width - 2 * m - (cols - 1) * gap) / cols;
+    const ch = (first.height - 2 * m - (rows - 1) * gap) / rows;
+    for (let k = 0; k < group.length; k++) {
+      const img = await doc.embedJpg(group[k].bytes);
+      const col = k % cols, row = Math.floor(k / cols);
+      const s = Math.min(cw / img.width, ch / img.height);
+      const w = img.width * s, h = img.height * s;
+      const cx = m + col * (cw + gap), cyTop = first.height - m - row * (ch + gap);
+      page.drawImage(img, { x: cx + (cw - w) / 2, y: cyTop - ch + (ch - h) / 2, width: w, height: h });
+    }
+  }
 }
 
 export async function sha256(bytes) {

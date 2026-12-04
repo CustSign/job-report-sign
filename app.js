@@ -1,4 +1,61 @@
-import { GRID_ROWS, makeFillable, readModel, buildPdf, measureColumn, fitsCell, openWithPdfjs, sha256 } from "./core.js";
+import { GRID_ROWS, makeFillable, readModel, buildPdf, measureColumn, fitsCell, openWithPdfjs, sha256, inspectPdf } from "./core.js";
+
+// ---------------------------------------------------------------- settings (from settings.js, editable on GitHub)
+const DEFAULTS = {
+  customerStatement: "Hand the phone to the customer. Please check the report below. By signing, the customer endorses the contents and confirms that the above mentioned work has been completed.",
+  signButtonText: "Customer: sign for acceptance",
+  dateFormat: "MM/DD/YY",
+  timeFormat: "24h",
+  showTodayNowButtons: true,
+  timeBoxTextSize: 9,
+  jobPerformedTextSize: 10,
+  requireAtLeastOneDate: false,
+  requiredTimeBoxes: [],
+  requireJobPerformed: false,
+  photosPerPage: 1,
+  photoQuality: 0.8,
+  fileName: "Job_{job}_signed",
+};
+const ROW_KEYS = GRID_ROWS.map(r => r.key);
+const isText = (v) => typeof v === "string" && v.trim().length > 0;
+const isBool = (v) => typeof v === "boolean";
+const between = (lo, hi) => (v) => typeof v === "number" && v >= lo && v <= hi;
+const RULES = {
+  customerStatement: [isText, "some text in quote marks"],
+  signButtonText: [isText, "some text in quote marks"],
+  dateFormat: [(v) => ["MM/DD/YY", "MM/DD/YYYY", "DD/MM/YY", "DD/MM/YYYY", "YYYY-MM-DD"].includes(v), '"MM/DD/YY", "MM/DD/YYYY", "DD/MM/YY", "DD/MM/YYYY" or "YYYY-MM-DD"'],
+  timeFormat: [(v) => v === "24h" || v === "12h", '"24h" or "12h"'],
+  showTodayNowButtons: [isBool, "true or false (no quote marks)"],
+  timeBoxTextSize: [between(6, 12), "a number from 6 to 12"],
+  jobPerformedTextSize: [between(7, 14), "a number from 7 to 14"],
+  requireAtLeastOneDate: [isBool, "true or false (no quote marks)"],
+  requiredTimeBoxes: [(v) => Array.isArray(v) && v.every(x => ROW_KEYS.includes(x)), "a list like [\"Date\", \"ArrivalTime\"] using: " + ROW_KEYS.join(", ")],
+  requireJobPerformed: [isBool, "true or false (no quote marks)"],
+  photosPerPage: [(v) => [1, 2, 4].includes(v), "1, 2 or 4"],
+  photoQuality: [between(0.5, 0.95), "a number from 0.5 to 0.95"],
+  fileName: [isText, "some text in quote marks"],
+};
+function loadSettings() {
+  const raw = window.APP_SETTINGS;
+  const problems = [];
+  const cfg = { ...DEFAULTS };
+  if (window.__settingsErrors && window.__settingsErrors.length) {
+    const e = window.__settingsErrors[0];
+    problems.push(`settings.js has a typing mistake near line ${e.line} (often a missing quote mark " or comma). All built-in settings are being used until it's fixed.`);
+  } else if (!raw || typeof raw !== "object") {
+    problems.push("settings.js couldn't be loaded. Built-in settings are being used.");
+  }
+  if (raw && typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw)) {
+      if (!(k in RULES)) { problems.push(`"${k}" isn't a setting the app knows. Check the spelling.`); continue; }
+      const [ok, hint] = RULES[k];
+      if (ok(v)) cfg[k] = v;
+      else problems.push(`"${k}" should be ${hint}. Using the built-in value for now.`);
+    }
+  }
+  return { cfg, problems };
+}
+const { cfg: CFG, problems: SETTINGS_PROBLEMS } = loadSettings();
 
 // ---------------------------------------------------------------- storage (IndexedDB, on this device only)
 const DB = (() => {
@@ -64,11 +121,17 @@ function toast(msg, ms = 3200) {
 }
 
 const STAGE_TEXT = {
-  fill: "Filling in", review: "Ready to review", customer: "Waiting for customer signature", done: "Signed – ready to send",
+  fill: "Filling in", review: "Waiting for customer signature", customer: "Waiting for customer signature", done: "Signed – ready to send",
 };
 
 // ---------------------------------------------------------------- home
 async function refreshHome() {
+  const warn = $("settings-warn");
+  warn.hidden = !SETTINGS_PROBLEMS.length;
+  if (SETTINGS_PROBLEMS.length) {
+    warn.innerHTML = "";
+    warn.append(el("b", {}, "Check settings.js"), el("ul", {}, SETTINGS_PROBLEMS.map(p => el("li", {}, p))));
+  }
   const cur = await DB.get("current");
   $("resume").hidden = !cur;
   if (cur) {
@@ -114,6 +177,7 @@ async function openPdf(blob, fileName) {
       bytes,
       values: m.values,
       sigs: { engineer: null, customer: null },
+      attachments: [],
       stage: "fill",
       createdAt: Date.now(),
     };
@@ -134,8 +198,16 @@ async function enterStage() {
 
 // ---------------------------------------------------------------- fill
 const pad2 = (n) => String(n).padStart(2, "0");
-const today = () => { const d = new Date(); return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}/${String(d.getFullYear()).slice(2)}`; };
-const nowTime = () => { const d = new Date(); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+const today = () => {
+  const d = new Date(), D = pad2(d.getDate()), M = pad2(d.getMonth() + 1), Y = String(d.getFullYear()), y = Y.slice(2);
+  return { "MM/DD/YY": `${M}/${D}/${y}`, "MM/DD/YYYY": `${M}/${D}/${Y}`, "DD/MM/YY": `${D}/${M}/${y}`, "DD/MM/YYYY": `${D}/${M}/${Y}`, "YYYY-MM-DD": `${Y}-${M}-${D}` }[CFG.dateFormat];
+};
+const nowTime = () => {
+  const d = new Date();
+  if (CFG.timeFormat === "12h") { const h = d.getHours() % 12 || 12; return `${h}:${pad2(d.getMinutes())} ${d.getHours() < 12 ? "AM" : "PM"}`; }
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+const buildOpts = (extra = {}) => ({ gridFont: CFG.timeBoxTextSize, jpFont: CFG.jobPerformedTextSize, attachments: S.attachments || [], photosPerPage: CFG.photosPerPage, ...extra });
 
 function renderFill() {
   const body = $("fill-body");
@@ -158,11 +230,13 @@ function renderFill() {
         if (!name) return null;
         const input = el("input", { type: "text", value: S.values[name] || "", autocomplete: "off", inputmode: r.key === "Date" ? "numeric" : "text",
           "aria-label": `${r.label}, column ${c.col}` });
-        const check = async () => input.classList.toggle("bad", !(await fitsCell(input.value, 63)));
-        input.addEventListener("input", () => { setValue(name, input.value); updateSum(); check(); });
+        input.dataset.field = name;
+        const check = async () => input.classList.toggle("bad", !(await fitsCell(input.value, 63, CFG.timeBoxTextSize)));
+        input.addEventListener("input", () => { input.classList.remove("missing"); setValue(name, input.value); updateSum(); check(); });
         check();
         let quick = el("span", { class: "spacer" });
-        if (r.key === "Date") quick = el("button", { class: "btn mini", type: "button", onclick: () => { input.value = today(); input.dispatchEvent(new Event("input")); } }, "Today");
+        if (!CFG.showTodayNowButtons) quick = null;
+        else if (r.key === "Date") quick = el("button", { class: "btn mini", type: "button", onclick: () => { input.value = today(); input.dispatchEvent(new Event("input")); } }, "Today");
         else if (r.key !== "BreakTime") quick = el("button", { class: "btn mini", type: "button", onclick: () => { input.value = nowTime(); input.dispatchEvent(new Event("input")); } }, "Now");
         return el("div", { class: "frow" }, el("label", {}, r.label), input, quick);
       });
@@ -185,7 +259,7 @@ function renderFill() {
       const ta = el("textarea", { "aria-label": `Job performed page ${j.page}, ${side} column`, spellcheck: "true" });
       ta.value = S.values[f.name] || "";
       const measure = async () => {
-        const { used, capacity } = await measureColumn(ta.value, f.width, f.height);
+        const { used, capacity } = await measureColumn(ta.value, f.width, f.height, CFG.jobPerformedTextSize);
         meter.textContent = `${used} / ${capacity} lines`;
         const over = used > capacity;
         meter.classList.toggle("over", over);
@@ -204,7 +278,7 @@ function renderFill() {
   body.append(el("div", { class: "section-title" }, "Signatures"));
   body.append(el("div", { class: "card sig-info" },
     sigPages.length
-      ? `Engineer and customer each sign once at the end. Their signatures are placed in the signature boxes on ${sigPages.length === 1 ? "page " + sigPages[0] : "all " + sigPages.length + " pages"}.`
+      ? `The customer signs once at the end. Their signature is placed in the customer signature box on ${sigPages.length === 1 ? "page " + sigPages[0] : "all " + sigPages.length + " pages"}. The engineer boxes are left blank.`
       : "No signature boxes were found on this report."));
 }
 
@@ -213,7 +287,47 @@ function setValue(name, v) {
   persist();
 }
 
+// Required fields (set in settings.js). Returns a list of what's missing.
+function missingFields() {
+  const missing = [];
+  document.querySelectorAll(".frow input.missing").forEach(i => i.classList.remove("missing"));
+  const mark = (name) => { const i = document.querySelector(`input[data-field="${CSS.escape(name)}"]`); if (i) { i.classList.add("missing"); i.closest("details").open = true; } };
+  const val = (name) => (S.values[name] || "").trim();
+  if (CFG.requireAtLeastOneDate) {
+    const any = model.tables.some(t => t.cols.some(c => c.fields.Date && val(c.fields.Date)));
+    if (!any) {
+      missing.push("A date for at least one visit");
+      const first = model.tables[0] && model.tables[0].cols[0];
+      if (first && first.fields.Date) mark(first.fields.Date);
+    }
+  }
+  if (CFG.requiredTimeBoxes.length) {
+    model.tables.forEach((t, ti) => t.cols.forEach(c => {
+      const started = ROW_KEYS.some(k => c.fields[k] && val(c.fields[k]));
+      if (!started) return;
+      for (const k of CFG.requiredTimeBoxes) {
+        if (c.fields[k] && !val(c.fields[k])) {
+          missing.push(`Time table ${ti + 1}, column ${c.col}: ${GRID_ROWS.find(r => r.key === k).label}`);
+          mark(c.fields[k]);
+        }
+      }
+    }));
+  }
+  if (CFG.requireJobPerformed) {
+    const any = model.jobPerformed.some(j => ["left", "right"].some(s => j[s] && val(j[s].name)));
+    if (!any) missing.push("Job performed (some text)");
+  }
+  return missing;
+}
+
 $("to-review").onclick = async () => {
+  const missing = missingFields();
+  if (missing.length) {
+    alert("Please fill in before the customer review:\n\n• " + missing.slice(0, 12).join("\n• ") + (missing.length > 12 ? `\n…and ${missing.length - 12} more` : ""));
+    const first = document.querySelector("input.missing");
+    if (first) first.scrollIntoView({ block: "center" });
+    return;
+  }
   S.stage = "review";
   await persist(true);
   await renderReview();
@@ -221,7 +335,7 @@ $("to-review").onclick = async () => {
 };
 
 // ---------------------------------------------------------------- review / preview
-async function renderPages(bytes, holder) {
+async function renderPages(bytes, holder, reportPages = Infinity) {
   holder.innerHTML = "";
   const doc = await openWithPdfjs(bytes);
   const width = Math.min(holder.clientWidth || window.innerWidth - 24, 736);
@@ -231,31 +345,112 @@ async function renderPages(bytes, holder) {
     const base = page.getViewport({ scale: 1 });
     const vp = page.getViewport({ scale: (width / base.width) * dpr });
     const c = el("canvas", { width: Math.round(vp.width), height: Math.round(vp.height) });
-    holder.append(c, el("div", { class: "page-label" }, `Page ${p} of ${doc.numPages}`));
+    holder.append(c, el("div", { class: "page-label" }, `Page ${p} of ${doc.numPages}${p > reportPages ? " · extra page" : ""}`));
     await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
   }
   doc.close();
 }
 
 async function renderReview() {
-  const customer = S.stage === "customer";
-  $("review-title").textContent = customer ? "Customer review" : "Review report";
-  $("review-step").innerHTML = customer ? "<b>4</b>/4" : "<b>2</b>/4";
+  $("review-title").textContent = "Customer review";
+  $("review-step").innerHTML = "<b>2</b>/3";
   const note = $("review-note");
-  note.className = "note" + (customer ? " customer" : "");
-  note.textContent = customer
-    ? "Please check the report below. By signing, the customer endorses the contents and confirms that the above mentioned work has been completed."
-    : "This is exactly how the finished report will look. Check it, then sign as the engineer and hand the phone to the customer.";
-  $("review-next").textContent = customer ? "Customer: sign for acceptance" : "Engineer: sign";
+  note.className = "note customer";
+  note.textContent = CFG.customerStatement;
+  $("review-next").textContent = CFG.signButtonText;
+  renderExtras();
+  await refreshPreview();
+}
+
+async function refreshPreview() {
   busy(true, "Building preview…");
   try {
-    const bytes = await buildPdf(S.bytes, S.values, S.sigs);
-    await renderPages(bytes, $("review-pages"));
+    const bytes = await buildPdf(S.bytes, S.values, S.sigs, buildOpts());
+    await renderPages(bytes, $("review-pages"), model.pageCount);
+  } catch (e) {
+    console.error(e); alert("Couldn't build the preview: " + (e.message || e));
   } finally { busy(false); }
 }
 
+// ---------------------------------------------------------------- extra pages
+function renderExtras() {
+  const list = $("extras-list");
+  list.innerHTML = "";
+  const items = S.attachments || [];
+  items.forEach((a, i) => {
+    let thumb;
+    if (a.kind === "image") {
+      thumb = el("img", { alt: "" });
+      thumb.src = URL.createObjectURL(new Blob([a.bytes], { type: "image/jpeg" }));
+    } else thumb = el("div", { class: "pdf-ico" }, "PDF");
+    const move = async (d) => {
+      const j = i + d; [items[i], items[j]] = [items[j], items[i]];
+      await persist(true); renderExtras(); await refreshPreview();
+    };
+    list.append(el("li", {},
+      thumb,
+      el("div", { class: "x-name" }, el("div", {}, a.name), el("span", { class: "muted small" }, a.kind === "pdf" ? `${a.pages} page${a.pages === 1 ? "" : "s"}` : "Photo")),
+      el("button", { class: "x-btn", type: "button", "aria-label": "Move up", disabled: i === 0, onclick: () => move(-1) }, "\u2191"),
+      el("button", { class: "x-btn", type: "button", "aria-label": "Move down", disabled: i === items.length - 1, onclick: () => move(1) }, "\u2193"),
+      el("button", { class: "x-btn", type: "button", "aria-label": "Remove", onclick: async () => {
+        if (!confirm(`Remove "${a.name}"?`)) return;
+        items.splice(i, 1); await persist(true); renderExtras(); await refreshPreview();
+      } }, "\u2715")));
+  });
+}
+
+// Shrinks a photo to a sensible size (keeps the right way up) and returns JPEG bytes.
+async function prepareImage(file) {
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: "from-image" }); }
+  catch {
+    bmp = await new Promise((res, rej) => {
+      const img = new Image(); img.onload = () => res(img);
+      img.onerror = () => rej(new Error(`"${file.name}" isn't an image type the app can open. Try a JPG or PNG.`));
+      img.src = URL.createObjectURL(file);
+    });
+  }
+  const max = 2000;
+  const w0 = bmp.width, h0 = bmp.height;
+  const s = Math.min(1, max / Math.max(w0, h0));
+  const c = document.createElement("canvas");
+  c.width = Math.round(w0 * s); c.height = Math.round(h0 * s);
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(bmp, 0, 0, c.width, c.height);
+  const blob = await new Promise(r => c.toBlob(r, "image/jpeg", CFG.photoQuality));
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+async function addExtras(files) {
+  if (!files.length) return;
+  busy(true, files.length > 1 ? `Adding ${files.length} files…` : "Adding…");
+  const errors = [];
+  S.attachments ||= [];
+  for (const f of files) {
+    try {
+      const isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+      if (isPdf) {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        const pages = await inspectPdf(bytes);
+        S.attachments.push({ kind: "pdf", name: f.name, bytes, pages });
+      } else {
+        const bytes = await prepareImage(f);
+        const name = f.name && !/^image\.(jpe?g|png)$/i.test(f.name) ? f.name : `Photo ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+        S.attachments.push({ kind: "image", name, bytes });
+      }
+    } catch (e) { errors.push(`${f.name}: ${e.message || e}`); }
+  }
+  busy(false);
+  await persist(true);
+  renderExtras();
+  await refreshPreview();
+  if (errors.length) alert("Some files couldn't be added:\n\n" + errors.join("\n"));
+}
+$("extra-photo").addEventListener("change", (e) => { const f = [...e.target.files]; e.target.value = ""; addExtras(f); });
+$("extra-file").addEventListener("change", (e) => { const f = [...e.target.files]; e.target.value = ""; addExtras(f); });
+
 $("review-back").onclick = async () => {
-  if (S.sigs.engineer && !confirm("Going back to edit removes the engineer signature. Continue?")) return;
   S.sigs = { engineer: null, customer: null };
   S.stage = "fill";
   await persist(true);
@@ -263,23 +458,13 @@ $("review-back").onclick = async () => {
 };
 
 $("review-next").onclick = () => {
-  const customer = S.stage === "customer";
-  const n = model.sigs.filter(s => s.who === (customer ? "customer" : "engineer")).length;
+  const n = model.sigs.filter(s => s.who === "customer").length;
   openPad({
-    title: customer ? "Customer signature for acceptance" : "Engineer signature",
-    sub: n ? `Will be placed in ${n === 1 ? "the signature box" : "all " + n + " " + (customer ? "customer" : "engineer") + " boxes"}` : "",
+    title: "Customer signature",
+    sub: n ? `Will be placed in ${n === 1 ? "the signature box" : "all " + n + " customer boxes"}` : "",
     onAccept: async (sig) => {
-      if (!customer) {
-        S.sigs.engineer = sig;
-        S.stage = "customer";
-        await persist(true);
-        await renderReview();
-        show("review");
-        toast("Engineer signature added. Hand the phone to the customer.");
-      } else {
-        S.sigs.customer = sig;
-        await finish();
-      }
+      S.sigs.customer = sig;
+      await finish();
     },
   });
 };
@@ -289,7 +474,7 @@ async function finish() {
   busy(true, "Locking report…");
   try {
     S.signedAt = Date.now();
-    const out = await buildPdf(S.bytes, S.values, S.sigs, { signedAt: S.signedAt });
+    const out = await buildPdf(S.bytes, S.values, S.sigs, buildOpts({ signedAt: S.signedAt }));
     S.finalBytes = out;
     S.finalHash = await sha256(out);
     S.stage = "done";
@@ -301,13 +486,20 @@ async function finish() {
   } finally { busy(false); }
 }
 
-function outName() { return `${S.jobNumber ? "Job_" + S.jobNumber : S.fileBase}_signed.pdf`; }
+function outName() {
+  const d = new Date(S.signedAt || Date.now());
+  const name = CFG.fileName
+    .replace(/\{job\}/g, S.jobNumber || S.fileBase)
+    .replace(/\{date\}/g, `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`)
+    .replace(/[\\/:*?"<>|]+/g, "_").trim() || "report_signed";
+  return name.replace(/\.pdf$/i, "") + ".pdf";
+}
 
 async function renderDone() {
   $("done-meta").textContent = `Signed ${new Date(S.signedAt).toLocaleString()} · ${outName()} · fingerprint ${S.finalHash.slice(0, 12)}`;
   $("share-btn").hidden = !(navigator.canShare && navigator.canShare({ files: [new File([new Uint8Array(1)], "x.pdf", { type: "application/pdf" })] }));
   busy(true, "Loading…");
-  try { await renderPages(S.finalBytes, $("done-pages")); } finally { busy(false); }
+  try { await renderPages(S.finalBytes, $("done-pages"), model.pageCount); } finally { busy(false); }
 }
 
 $("share-btn").onclick = async () => {

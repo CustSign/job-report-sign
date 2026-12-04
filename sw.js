@@ -1,6 +1,6 @@
 // Offline support: keeps a copy of the app on the device so it opens with no connection.
 // It never sends report data anywhere; shared PDFs are held in a local cache only until the app opens them.
-const VERSION = "jrs-659155b10d";
+const VERSION = "jrs-cde8c27fb1";
 const ASSETS = [
   "./",
   "./FoxitDingbats.pfb",
@@ -18,6 +18,7 @@ const ASSETS = [
   "./LiberationSans-Italic.ttf",
   "./LiberationSans-Regular.ttf",
   "./app.js",
+  "./boot.js",
   "./core.js",
   "./icon-192.png",
   "./icon-512.png",
@@ -27,11 +28,12 @@ const ASSETS = [
   "./pdf-lib.min.js",
   "./pdf.min.mjs",
   "./pdf.worker.min.mjs",
+  "./settings.js",
   "./styles.css"
 ];
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(ASSETS.map((u) => new Request(u, { cache: "reload" })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (e) => {
@@ -65,6 +67,24 @@ self.addEventListener("fetch", (e) => {
   }
 
   if (e.request.method !== "GET") return;
+
+  // settings.js: always try the latest version first (so edits on GitHub apply without a new upload),
+  // and fall back to the saved copy when offline.
+  if (url.pathname.endsWith("/settings.js")) {
+    e.respondWith((async () => {
+      const cache = await caches.open(VERSION);
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 4000);
+        const res = await fetch(e.request.url, { cache: "no-cache", signal: ctrl.signal });
+        clearTimeout(timer);
+        if (res.ok) { await cache.put("./settings.js", res.clone()); return res; }
+      } catch (err) { /* offline or slow: use saved copy */ }
+      return (await cache.match("./settings.js")) || fetch(e.request);
+    })());
+    return;
+  }
+
   e.respondWith((async () => {
     const cache = await caches.open(VERSION);
     const isPage = e.request.mode === "navigate";
