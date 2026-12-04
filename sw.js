@@ -1,6 +1,6 @@
 // Offline support: keeps a copy of the app on the device so it opens with no connection.
 // It never sends report data anywhere; shared PDFs are held in a local cache only until the app opens them.
-const VERSION = "jrs-cde8c27fb1";
+const VERSION = "jrs-cde8c27fb1-2";
 const ASSETS = [
   "./",
   "./FoxitDingbats.pfb",
