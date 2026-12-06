@@ -89,7 +89,7 @@ window.APP_SETTINGS = {
   // Take the break time off the Working hours as well: true or false.
   // false = break counts only under "Other" (and is still inside Work begins to Work end).
   // true  = Working hours = Work begins to Work end, minus the break.
-  subtractBreakFromWorking: false,
+  subtractBreakFromWorking: true,
 
 
   // ---------------- Finished file ----------------
