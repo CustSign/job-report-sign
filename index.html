@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta name="theme-color" content="#0f2a4a">
+<title>SinicoUS Service</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<!-- DASHBOARD -->
+<section id="dash" class="screen active">
+  <div class="home-wrap">
+    <img src="icon-192.png" alt="" class="home-logo">
+    <h1>SinicoUS Service</h1>
+    <p class="badge"><span class="dot"></span>Works offline · your files never leave this device</p>
+
+    <div id="settings-warn" class="card settings-warn" hidden></div>
+
+    <button class="tile" id="tile-report" type="button">
+      <span class="tile-ico">&#128221;</span>
+      <span class="tile-text"><span class="tile-title">Job Report</span><span class="tile-sub" id="tile-report-sub">Fill in and get a report signed</span></span>
+      <span class="tile-arrow">&#8250;</span>
+    </button>
+    <button class="tile" id="tile-schedule" type="button">
+      <span class="tile-ico">&#128197;</span>
+      <span class="tile-text"><span class="tile-title">Schedule</span><span class="tile-sub" id="tile-schedule-sub">No schedule loaded yet</span></span>
+      <span class="tile-arrow">&#8250;</span>
+    </button>
+
+    <p class="muted small center">Tip: tap <b>Share</b> on a PDF in Gmail or My Files and choose <b>SinicoUS Service</b> to send it straight here.</p>
+    <p class="muted small center" id="app-version"></p>
+  </div>
+</section>
+
+<!-- JOB REPORT HOME -->
+<section id="home" class="screen">
+  <header class="topbar">
+    <button class="icon-btn" data-go="dash" aria-label="Dashboard">&#8592;</button>
+    <div class="topbar-title"><div class="t1">Job Report</div><div class="t2">Fill in, review and sign</div></div>
+  </header>
+  <div class="home-wrap job-home">
+    <div id="resume" class="card resume" hidden>
+      <div class="resume-label">Report in progress</div>
+      <div id="resume-name" class="resume-name"></div>
+      <div id="resume-stage" class="muted"></div>
+      <div class="row">
+        <button id="resume-go" class="btn primary">Continue</button>
+        <button id="resume-discard" class="btn ghost">Discard</button>
+      </div>
+    </div>
+
+    <label class="btn primary big" id="open-label">
+      Open report PDF
+      <input type="file" id="open-file" accept="application/pdf,.pdf" hidden>
+    </label>
+    <p class="muted small center">Tip: you can also tap <b>Share</b> on a report PDF in Gmail or My Files and choose <b>SinicoUS Service</b>.</p>
+  </div>
+</section>
+
+<!-- SCHEDULE -->
+<section id="schedule" class="screen">
+  <header class="topbar">
+    <button class="icon-btn" data-go="dash" aria-label="Dashboard">&#8592;</button>
+    <div class="topbar-title"><div class="t1">Schedule</div><div class="t2" id="sched-meta">No schedule loaded</div></div>
+  </header>
+  <main class="content sched-content">
+    <div id="sched-empty" class="card center">
+      <p><b>No schedule yet.</b></p>
+      <p class="muted small">Send the Gantt PDF from your computer to this phone (email, Quick Share…), then either tap <b>Share</b> on it and choose <b>SinicoUS Service</b>, or load it here.</p>
+    </div>
+    <div class="row wrap sched-tools">
+      <label class="btn primary">Load schedule PDF<input type="file" id="sched-file" accept="application/pdf,.pdf" hidden></label>
+      <button class="btn" id="sched-share" hidden>Share</button>
+      <span class="zoom" id="sched-zoom" hidden>
+        <button class="btn mini" id="zoom-out" aria-label="Zoom out">&#8722;</button>
+        <span id="zoom-level">100%</span>
+        <button class="btn mini" id="zoom-in" aria-label="Zoom in">&#65291;</button>
+      </span>
+    </div>
+    <div id="sched-pages" class="sched-pages"></div>
+    <p class="muted small center" id="sched-tip">Tip: turn the phone sideways, or use + to zoom and swipe to move around.</p>
+  </main>
+</section>
+
+<!-- INCOMING (a PDF shared into the app) -->
+<section id="incoming" class="screen">
+  <div class="home-wrap">
+    <img src="icon-192.png" alt="" class="home-logo">
+    <h1>What is this PDF?</h1>
+    <p class="badge" id="incoming-name"></p>
+    <div class="card">
+      <p class="muted small" id="incoming-hint"></p>
+      <div class="incoming-btns">
+        <button class="btn big" id="incoming-report">Job report</button>
+        <button class="btn big" id="incoming-schedule">Schedule</button>
+        <button class="btn ghost" id="incoming-cancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- FILL -->
+<section id="fill" class="screen">
+  <header class="topbar">
+    <button class="icon-btn" data-go="home" aria-label="Home">&#8592;</button>
+    <div class="topbar-title"><div class="t1">Fill in report</div><div class="t2 doc-name"></div></div>
+    <div class="steps"><b>1</b>/3</div>
+  </header>
+  <main class="content" id="fill-body"></main>
+  <footer class="actionbar">
+    <button class="btn primary wide" id="to-review">Review report &#8594;</button>
+  </footer>
+</section>
+
+<!-- REVIEW (engineer, then customer) -->
+<section id="review" class="screen">
+  <header class="topbar">
+    <button class="icon-btn" id="review-back" aria-label="Back">&#8592;</button>
+    <div class="topbar-title"><div class="t1" id="review-title">Review</div><div class="t2 doc-name"></div></div>
+    <div class="steps" id="review-step"><b>2</b>/3</div>
+  </header>
+  <main class="content">
+    <div class="card extras">
+      <div class="extras-head">
+        <div><b>Extra pages</b><div class="muted small">Photos, receipts or other documents. They're added after the report.</div></div>
+      </div>
+      <ul id="extras-list" class="extras-list"></ul>
+      <div class="row wrap">
+        <label class="btn">&#128247; Take photo<input type="file" id="extra-photo" accept="image/*" capture="environment" hidden></label>
+        <label class="btn">&#65291; Add PDF or image<input type="file" id="extra-file" accept="application/pdf,.pdf,image/*" multiple hidden></label>
+      </div>
+    </div>
+    <div id="review-note" class="note"></div>
+    <div id="review-pages" class="pages"></div>
+  </main>
+  <footer class="actionbar">
+    <button class="btn primary wide" id="review-next">Sign</button>
+  </footer>
+</section>
+
+<!-- DONE -->
+<section id="done" class="screen">
+  <header class="topbar">
+    <button class="icon-btn" data-go="home" aria-label="Home">&#8592;</button>
+    <div class="topbar-title"><div class="t1">Signed &amp; locked</div><div class="t2 doc-name"></div></div>
+    <div class="steps">&#10003;</div>
+  </header>
+  <main class="content">
+    <div class="card ok-card">
+      <div class="ok-title">&#10003; Report signed</div>
+      <div id="done-meta" class="muted small"></div>
+      <div class="row wrap">
+        <button class="btn primary" id="share-btn">Share / Send</button>
+        <button class="btn" id="save-btn">Save to phone</button>
+      </div>
+    </div>
+    <div id="done-pages" class="pages"></div>
+    <div class="row wrap end-actions">
+      <button class="btn ghost" id="edit-again">Edit report (removes signatures)</button>
+      <button class="btn ghost" id="new-report">Start new report</button>
+    </div>
+  </main>
+</section>
+
+<!-- SIGNATURE PAD (overlay) -->
+<div id="pad" class="pad" hidden>
+  <div class="pad-head">
+    <div>
+      <div class="pad-title" id="pad-title">Signature</div>
+      <div class="pad-sub" id="pad-sub"></div>
+    </div>
+    <button class="icon-btn light" id="pad-cancel" aria-label="Cancel">&#10005;</button>
+  </div>
+  <div class="pad-area">
+    <canvas id="pad-canvas"></canvas>
+    <div class="pad-line"><span>&#10005;</span></div>
+    <div class="pad-hint" id="pad-hint">Sign here with your finger or S Pen</div>
+  </div>
+  <div class="pad-tip">Tip: turn the phone sideways for a bigger signing area</div>
+  <div class="pad-foot">
+    <button class="btn" id="pad-clear">Clear</button>
+    <button class="btn primary" id="pad-accept" disabled>Accept signature</button>
+  </div>
+</div>
+
+<div id="busy" class="busy" hidden><div class="spinner"></div><div id="busy-text">Working…</div></div>
+<div id="toast" class="toast" hidden></div>
+
+<script src="boot.js"></script>
+<script src="settings.js"></script>
+<script src="pdf-lib.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
